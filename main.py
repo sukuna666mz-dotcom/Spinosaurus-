@@ -355,6 +355,16 @@ def _is_systemic_block(error: Exception) -> bool:
     return any(k in msg for k in ("sign in", "not a bot", "429", "too many requests"))
 
 
+def _audius_stream_ok(url: str) -> bool:
+    """فحص سريع: هل رابط Audius يرد فعلاً؟ (لو رجّع 503 نتخطاه بدل ما ffmpeg يفشل ويسكت)."""
+    try:
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-0", "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return resp.status < 400
+    except Exception:
+        return False
+
+
 def search_candidates(query: str):
     """Cheap search: ONE flat request per platform, nothing is resolved yet. A single
     unplayable result (sign-in required, DRM...) can no longer wipe out the whole list."""
@@ -405,7 +415,13 @@ def fetch_stream_multi(query: str):
         attempts += 1
 
         if source_name == "audius":  # already a direct stream URL, nothing to resolve
-            return entry["url"], entry["title"], entry.get("duration"), entry.get("thumbnail"), "audius"
+            if _audius_stream_ok(entry["url"]):
+                return entry["url"], entry["title"], entry.get("duration"), entry.get("thumbnail"), "audius"
+            # Audius رجّع خطأ (مثل 503): نتخطاه دقيقة ونجرب المصدر التالي
+            attempts -= 1
+            source_cooldown["audius"] = time.time() + 60
+            last_error = ValueError("Audius مش شغال دلوقتي (503)، جرب !sc أو رابط تاني.")
+            continue
 
         try:
             url, title, duration, thumb = fetch_stream(entry["url"], source_name)
