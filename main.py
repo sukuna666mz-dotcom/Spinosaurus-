@@ -1510,6 +1510,13 @@ async def on_ready():
         print("Music library load failed:", e)
     if not voice_health_check.is_running():
         voice_health_check.start()
+    if not getattr(bot, "_web_started", False):
+        bot._web_started = True
+        try:
+            import webplayer
+            await webplayer.start(audius_search)
+        except Exception as e:
+            print("Web player failed to start:", e)
 
 
 load_opus()
