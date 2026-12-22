@@ -4,6 +4,7 @@ import sys
 import shutil
 import json
 import time
+import types
 import glob
 import random
 import difflib
@@ -1213,6 +1214,158 @@ async def slash_play(interaction: discord.Interaction, query: str):
     await queue_and_play(shim, query, guess_source(query))
 
 
+# ---------- جسر موقع المشغّل (Spinosaurus Music) <-> الروم الصوتي ----------
+
+def _find_voice(user_id: int):
+    """يلاقي أول روم صوتي فيه المستخدم (من كل السيرفرات اللي فيها البوت)."""
+    for g in bot.guilds:
+        for ch in list(g.voice_channels) + list(g.stage_channels):
+            if user_id in ch.voice_states:
+                return g, ch
+    return None, None
+
+
+class WebCtx:
+    """يحاكي ctx بحيث يشتغل queue_and_play() من طلب جاي من الموقع."""
+    def __init__(self, guild, user_id, vchannel):
+        self.guild = guild
+        member = guild.get_member(user_id)
+        self.author = types.SimpleNamespace(
+            id=user_id,
+            display_name=member.display_name if member else "مستخدم الموقع",
+            mention=f"<@{user_id}>",
+            voice=types.SimpleNamespace(channel=vchannel),
+        )
+        me = guild.me
+        if me is not None and vchannel.permissions_for(me).send_messages:
+            self.channel = vchannel  # شات الروم الصوتي نفسه
+        else:
+            self.channel = guild.system_channel or next(
+                (c for c in guild.text_channels if me is not None and c.permissions_for(me).send_messages),
+                vchannel,
+            )
+
+    @property
+    def voice_client(self):
+        return self.guild.voice_client
+
+    async def send(self, *args, **kwargs):
+        try:
+            return await self.channel.send(*args, **kwargs)
+        except Exception:
+            return None
+
+
+def _web_item_query(item: dict):
+    if item.get("source") == "soundcloud" and item.get("url"):
+        return item["url"], "soundcloud"
+    title = (item.get("title") or "").strip()
+    # يوتيوب/Audius: نبحث بالاسم في كل المصادر (يوتيوب محظور من الاستضافة فيقع على ساوند كلاود)
+    return (title, "youtube") if title else (None, None)
+
+
+async def web_voice_state(user_id: int):
+    g, ch = _find_voice(user_id)
+    if not g:
+        return {"in_voice": False}
+    gid = g.id
+    vc = g.voice_client
+    active = bool(vc and (vc.is_playing() or vc.is_paused()) and gid in now_playing)
+    return {
+        "in_voice": True,
+        "guild": g.name,
+        "channel": ch.name,
+        "playing": now_playing.get(gid) if active else None,
+        "paused": bool(vc and vc.is_paused()),
+        "source": now_source.get(gid) if active else None,
+        "thumb": now_thumbnail.get(gid) if active else None,
+        "duration": now_duration.get(gid) if active else None,
+        "elapsed": int(get_elapsed(gid)) if active else 0,
+        "queue": len(queues.get(gid, [])),
+        "volume": int(volumes.get(gid, 0.5) * 100),
+    }
+
+
+async def web_voice_add(user_id: int, items):
+    g, ch = _find_voice(user_id)
+    if not g:
+        return {"error": "ادخل روم صوتي في ديسكورد أول."}
+    ctx = WebCtx(g, user_id, ch)
+    added = 0
+    first = True
+    for it in items:
+        query, src = _web_item_query(it)
+        if not query:
+            continue
+        if first:
+            first = False
+            await queue_and_play(ctx, query, src)
+        else:
+            queues.setdefault(g.id, []).append((query, src))
+        added += 1
+    if not added:
+        return {"error": "ما قدرت أجهّز هذه العناصر."}
+    vc = g.voice_client
+    if vc and not (vc.is_playing() or vc.is_paused()) and queues.get(g.id):
+        await play_next(g, ctx.channel)
+    return {"ok": True, "added": added, "msg": f"✅ أُضيف {added} إلى الفويس"}
+
+
+async def web_voice_ctl(user_id: int, action: str, value=None):
+    g, ch = _find_voice(user_id)
+    if not g:
+        return {"error": "ادخل روم صوتي في ديسكورد أول."}
+    gid = g.id
+    vc = g.voice_client
+    if not vc:
+        return {"error": "البوت مو متصل بروم صوتي."}
+    if vc.channel and vc.channel.id != ch.id:
+        return {"error": "لازم تكون في نفس الروم الصوتي مع البوت."}
+    if action == "pause":
+        if vc.is_playing():
+            vc.pause()
+            mark_paused(gid)
+    elif action == "resume":
+        if vc.is_paused():
+            vc.resume()
+            mark_resumed(gid)
+    elif action == "skip":
+        if vc.is_playing() or vc.is_paused():
+            loop_mode[gid] = False
+            vc.stop()
+            return {"ok": True, "msg": "⏭️ تم التخطي"}
+    elif action == "stop":
+        await stop_all(g)
+        return {"ok": True, "msg": "⏹️ تم الإيقاف"}
+    elif action == "volume":
+        vol = max(10, min(150, int(value or 50))) / 100
+        volumes[gid] = vol
+        if isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = vol
+        if gid in panels:
+            try:
+                await panels[gid].edit(embed=build_embed(gid))
+            except Exception:
+                pass
+        return {"ok": True, "msg": f"🔊 الصوت: {int(vol * 100)}%"}
+    return {"ok": True}
+
+
+@bot.tree.command(name="link", description="اربط موقع المشغّل بحسابك عشان يشغّل في الروم الصوتي")
+@app_commands.describe(code="الرمز الظاهر في الموقع")
+async def slash_link(interaction: discord.Interaction, code: str):
+    try:
+        import webplayer
+        ok = webplayer.complete_link(code, interaction.user.id)
+    except Exception:
+        ok = False
+    await interaction.response.send_message(
+        "✅ تم ربط الموقع بحسابك. ارجع للموقع وفعّل وضع «في الفويس»." if ok
+        else "❌ الرمز غير صحيح أو انتهت صلاحيته. خذ رمزاً جديداً من الموقع.",
+        ephemeral=True,
+    )
+
+
 # ---------- AI chat: reply when @mentioned (shared memory per channel — everyone in
 # the channel talks to the bot in the same ongoing thread) ----------
 
@@ -1514,7 +1667,10 @@ async def on_ready():
         bot._web_started = True
         try:
             import webplayer
-            await webplayer.start(audius_search)
+            await webplayer.start(
+                audius_search,
+                types.SimpleNamespace(state=web_voice_state, add=web_voice_add, ctl=web_voice_ctl),
+            )
         except Exception as e:
             print("Web player failed to start:", e)
 
